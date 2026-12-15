@@ -15,9 +15,12 @@
 package prow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,61 +125,168 @@ func pendingOrTerminal(status, conclusion string) (string, error) {
 // pipelineDispatchEligible reports whether this head is waiting on an announced
 // second-stage dispatch. It refuses failing, missing, held, unannounced, started
 // or already-triggered heads.
-func (c *Client) pipelineDispatchEligible(snapshot github.Snapshot) (bool, error) {
+func (c *Client) pipelineDispatchEligible(snapshot github.Snapshot) (announced, waiting []string, err error) {
 	ordered, err := orderedComments(snapshot.Comments)
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
 	for _, comment := range ordered {
 		if !contains(c.config.Actors.Schedulers, comment.Author) || !schedulingAnnouncement.MatchString(comment.Body) {
 			continue
 		}
 		if err := unedited(comment); err != nil {
-			return false, err
+			return nil, nil, err
 		}
 	}
 	for _, label := range snapshot.Pull.Labels {
 		if label == github.HoldLabel {
-			return false, errors.New("an active hold blocks pipeline dispatch")
+			return nil, nil, errors.New("an active hold blocks pipeline dispatch")
 		}
 	}
 	holds := activeHolds(ordered, snapshot, c.config.Actors)
 	for _, hold := range holds {
 		if hold.Kind != "" {
-			return false, errors.New("an active hold blocks pipeline dispatch")
+			return nil, nil, errors.New("an active hold blocks pipeline dispatch")
 		}
 	}
 	states, err := c.classifyRequiredCI(snapshot)
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
 	if len(states.failing) > 0 {
-		return false, fmt.Errorf("required second-stage check failing: %s", strings.Join(states.failing, ", "))
+		return nil, nil, fmt.Errorf("required second-stage check failing: %s", strings.Join(states.failing, ", "))
 	}
 	if len(states.missing) > 0 {
-		return false, fmt.Errorf("required CI missing: %s", strings.Join(states.missing, ", "))
+		return nil, nil, fmt.Errorf("required CI missing: %s", strings.Join(states.missing, ", "))
 	}
 	if len(c.config.PipelineRequiredChecks) > 0 {
 		for _, name := range c.config.PipelineRequiredChecks {
 			if !requiredSuccess(states, name) {
-				return false, fmt.Errorf("pipeline readiness check is not green: %s", name)
+				return nil, nil, fmt.Errorf("pipeline readiness check is not green: %s", name)
 			}
 		}
 	}
-	announced, found := hasSchedulingAnnouncement(ordered, c.config.Actors.Schedulers, headTransitionCutoff(snapshot))
-	if !found {
-		return false, nil
+	announced, _ = hasSchedulingAnnouncement(ordered, c.config.Actors.Schedulers, headTransitionCutoff(snapshot))
+	return announced, pendingAnnouncedRequiredChecks(states.pending, announced), nil
+}
+
+// recoverPipeline retests terminal, stale second-stage checks after a verified transient failure.
+func (c *Client) recoverPipeline(ctx context.Context, request PipelineDispatchRequest, snapshot github.Snapshot, waiting []string) (Result, error) {
+	runURLs, err := c.stalePipelineRuns(snapshot, waiting)
+	if err != nil {
+		return Result{}, err
 	}
-	waiting := pendingAnnouncedRequiredChecks(states.pending, announced)
-	if len(waiting) == 0 {
-		return false, nil
+	if len(runURLs) == 0 {
+		return c.noPipelineAction(request.Number, request.ExpectedHead, "second-stage CI has started; stale terminal runs could not be established"), nil
 	}
-	for _, announcedJob := range announced {
-		if hasRunForAnnouncedJob(snapshot, announcedJob) {
-			return false, nil
+	var commands, evidence []string
+	transient := false
+	for i, runURL := range runURLs {
+		state, err := request.InspectRun(ctx, runURL, request.ExpectedHead)
+		if err != nil {
+			return Result{}, fmt.Errorf("inspect second-stage job %s: %w", waiting[i], err)
 		}
+		switch state {
+		case PipelineRunSucceeded:
+			continue
+		case PipelineRunTransient:
+			transient = true
+		case PipelineRunAborted:
+		default:
+			return c.noPipelineAction(request.Number, request.ExpectedHead, "second-stage job "+waiting[i]+" has no verified transient failure"), nil
+		}
+		commands = append(commands, "/test "+waiting[i])
+		evidence = append(evidence, waiting[i]+": "+string(state)+" ("+runURL+")")
 	}
-	return true, nil
+	if !transient {
+		return c.noPipelineAction(request.Number, request.ExpectedHead, "no verified transient second-stage failure to retest"), nil
+	}
+	fresh, err := c.snapshot(ctx, request.Number, request.ExpectedHead)
+	if err != nil {
+		return Result{}, err
+	}
+	if prior, found, err := c.prior(fresh, "pipeline-retest", request.ExpectedHead); err != nil || found {
+		return prior, err
+	}
+	_, current, err := c.pipelineDispatchEligible(fresh)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %w", ErrNotEligible, err)
+	}
+	currentURLs, err := c.stalePipelineRuns(fresh, current)
+	if err != nil {
+		return Result{}, err
+	}
+	if !samePull(snapshot.Pull, fresh.Pull) || !slices.Equal(snapshot.Pull.Labels, fresh.Pull.Labels) || !slices.Equal(waiting, current) || !slices.Equal(runURLs, currentURLs) {
+		return c.noPipelineAction(request.Number, request.ExpectedHead, "second-stage evidence changed before retest"), nil
+	}
+	body := strings.Join(commands, "\n") + "\n\nRetest after a verified transient second-stage failure.\n\n" + strings.Join(evidence, "\n")
+	result, err := c.post(ctx, request.Number, request.ExpectedHead, "pipeline-retest", body, fresh, nil)
+	result.Detail = "second-stage retest: " + strings.Join(evidence, "; ")
+	return result, err
+}
+
+// stalePipelineRuns finds the newest public run for every pending, URL-less required status.
+func (c *Client) stalePipelineRuns(snapshot github.Snapshot, waiting []string) ([]string, error) {
+	states, err := c.classifyRequiredCI(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if len(waiting) != len(states.pending) {
+		return nil, nil
+	}
+	latest, err := latestStatuses(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	pull := snapshot.Pull
+	repo := strings.ReplaceAll(pull.BaseRepo, "/", "_")
+	jobPrefix := "pull-ci-" + strings.ReplaceAll(pull.BaseRepo, "/", "-") + "-" + pull.BaseRef + "-"
+	urls := make([]string, 0, len(waiting))
+	for _, job := range waiting {
+		name := announcedJobContext(job)
+		status := latest[name]
+		if status.State != "pending" || status.Description != "Waiting for pipeline condition to trigger this job" || states.checks[name].url != "" {
+			return nil, nil
+		}
+		for _, check := range snapshot.Checks {
+			if strings.EqualFold(check.Name, name) && check.Status != "completed" {
+				return nil, nil
+			}
+		}
+		prefix := fmt.Sprintf("https://prow.ci.openshift.org/view/gs/test-platform-results-public/pr-logs/pull/%s/%d/%s%s/", repo, pull.Number, jobPrefix, job)
+		var newest uint64
+		for _, status := range snapshot.Statuses {
+			if !strings.EqualFold(status.Context, name) {
+				continue
+			}
+			id, ok := strings.CutPrefix(strings.TrimSuffix(status.TargetURL, "/"), prefix)
+			if !ok {
+				continue
+			}
+			build, err := strconv.ParseUint(id, 10, 64)
+			if err == nil && build > newest {
+				newest = build
+			}
+		}
+		if newest == 0 {
+			return nil, nil
+		}
+		urls = append(urls, prefix+strconv.FormatUint(newest, 10))
+	}
+	return urls, nil
+}
+
+// validPipelineRetest recognizes only unique named tests for configured required Prow jobs.
+func (c *Client) validPipelineRetest(commands []string) bool {
+	seen := map[string]bool{}
+	for _, command := range commands {
+		job, ok := strings.CutPrefix(command, "/test ")
+		if !ok || !namePattern.MatchString(job) || !containsFold(c.config.RequiredChecks, announcedJobContext(job)) || seen[job] {
+			return false
+		}
+		seen[job] = true
+	}
+	return len(seen) > 0
 }
 
 func mergeRequiredState(states map[string]ciState, key, state, url string) error {
@@ -308,9 +418,11 @@ func pendingAnnouncedRequiredChecks(pending, announced []string) []string {
 		lowerPending[strings.ToLower(name)] = struct{}{}
 	}
 	for _, job := range announced {
-		if _, ok := lowerPending[announcedJobContext(job)]; !ok {
+		name := announcedJobContext(job)
+		if _, ok := lowerPending[name]; !ok {
 			continue
 		}
+		delete(lowerPending, name)
 		waiting = append(waiting, job)
 	}
 	return waiting

@@ -1324,6 +1324,80 @@ func TestPipelineDispatchPostsFixedHandoff(t *testing.T) {
 	}
 }
 
+func TestPipelineDispatchRetestsStaleTerminalRunsOnce(t *testing.T) {
+	const root = "https://prow.ci.openshift.org/view/gs/test-platform-results-public/pr-logs/pull/Azure_ARO-HCP/42/pull-ci-Azure-ARO-HCP-main-"
+	const parallel = root + "e2e-parallel/101"
+	const upgrade = root + "e2e-parallel-inplace-upgrade/102"
+	for _, test := range []struct {
+		name        string
+		change      func(*source)
+		parallel    prow.PipelineRunState
+		upgrade     prow.PipelineRunState
+		wantCommand string
+	}{
+		{name: "transient and aborted", parallel: prow.PipelineRunTransient, upgrade: prow.PipelineRunAborted, wantCommand: "/test e2e-parallel\n/test e2e-parallel-inplace-upgrade"},
+		{name: "do not retest a passing job", parallel: prow.PipelineRunTransient, upgrade: prow.PipelineRunSucceeded, wantCommand: "/test e2e-parallel"},
+		{name: "ordinary failure", parallel: prow.PipelineRunFailed, upgrade: prow.PipelineRunAborted},
+		{name: "execution is pending", change: func(s *source) { s.snapshot.Statuses[2].TargetURL = upgrade }},
+		{name: "not a pipeline placeholder", change: func(s *source) { s.snapshot.Statuses[2].Description = "Job queued." }},
+		{name: "a replacement run appears during diagnosis", parallel: prow.PipelineRunTransient, upgrade: prow.PipelineRunAborted, change: func(s *source) {
+			s.onRead = func(s *source) {
+				if s.reads == 2 {
+					s.snapshot.Statuses[2].TargetURL = root + "e2e-parallel-inplace-upgrade/103"
+				}
+			}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := pipelineFixture()
+			for i, runURL := range []string{parallel, upgrade} {
+				s.snapshot.Statuses[i+1].Description = "Waiting for pipeline condition to trigger this job"
+				history := s.snapshot.Statuses[i+1]
+				history.ID += 10
+				history.CreatedAt = "2026-11-19T09:00:00Z"
+				history.TargetURL = runURL
+				s.snapshot.Statuses = append(s.snapshot.Statuses, history)
+			}
+			if test.change != nil {
+				test.change(s)
+			}
+			request := pipelineRequestFn()
+			request.InspectRun = func(_ context.Context, url, sha string) (prow.PipelineRunState, error) {
+				if sha != head {
+					t.Fatalf("unexpected head %q", sha)
+				}
+				switch url {
+				case parallel:
+					return test.parallel, nil
+				case upgrade:
+					return test.upgrade, nil
+				default:
+					t.Fatalf("unexpected run %s", url)
+					return "", nil
+				}
+			}
+			client := pipelineClient(t, s)
+			result, err := client.PipelineDispatch(context.Background(), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.wantCommand == "" {
+				if s.writes != 0 || result.Receipt.Outcome != "not-applicable" {
+					t.Fatalf("unexpected retest: %+v writes=%d", result, s.writes)
+				}
+				return
+			}
+			if s.writes != 1 || !strings.HasPrefix(s.bodies[0], test.wantCommand+"\n\n") || result.Receipt.Outcome != "requested" {
+				t.Fatalf("expected named retest, got %+v: %q", result, s.bodies)
+			}
+			replay, err := client.PipelineDispatch(context.Background(), request)
+			if err != nil || s.writes != 1 || replay.Receipt.Outcome != "duplicate" {
+				t.Fatalf("replayed retest: %+v err=%v writes=%d", replay, err, s.writes)
+			}
+		})
+	}
+}
+
 func TestPipelineDispatchRejectsOtherCommands(t *testing.T) {
 	for _, trigger := range []string{"approve", "lgtm", "override ci", "test e2e-parallel", "pipeline required\n/approve"} {
 		t.Run(trigger, func(t *testing.T) {

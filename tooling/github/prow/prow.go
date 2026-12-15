@@ -98,7 +98,18 @@ type PipelineDispatchRequest struct {
 	Number       int
 	ExpectedHead string
 	Reason       string
+	InspectRun   func(ctx context.Context, runURL, head string) (PipelineRunState, error)
 }
+
+// PipelineRunState describes the terminal evidence available for a Prow run.
+type PipelineRunState string
+
+const (
+	PipelineRunSucceeded PipelineRunState = "succeeded"
+	PipelineRunAborted   PipelineRunState = "aborted"
+	PipelineRunTransient PipelineRunState = "transient failure"
+	PipelineRunFailed    PipelineRunState = "failed"
+)
 
 // RetestRequest binds a diagnosis to a current failure and a distinct comparison
 // run of the same canonical Prow job. Job optionally selects that canonical job;
@@ -197,12 +208,7 @@ func New(source Source, config Config) (*Client, error) {
 	return &Client{source: source, config: config}, nil
 }
 
-// PipelineDispatch requests the fixed second-stage handoff only when a trusted
-// scheduling controller announced eligible jobs, the readiness gate passed, one
-// or more required second-stage checks are pending without a failure or hold,
-// and no dispatch was already recorded for this head. One fresh snapshot gates
-// the request; guarded publication is not compare-and-swap. The trusted request
-// comment consumes the durable per-head dispatch budget.
+// PipelineDispatch requests initial dispatch or a bounded recovery for announced jobs.
 //
 // Two maintenance workflows may carry dispatch for overlapping owned PRs, each under
 // its own top-level concurrency group. A check-then-create marker cannot rule out a
@@ -220,14 +226,32 @@ func (c *Client) PipelineDispatch(ctx context.Context, request PipelineDispatchR
 	if err != nil {
 		return Result{}, err
 	}
-	if prior, found, err := c.prior(snapshot, "pipeline", request.ExpectedHead); err != nil || found {
+	if prior, found, err := c.prior(snapshot, "pipeline-retest", request.ExpectedHead); err != nil || found {
 		return prior, err
 	}
-	pending, err := c.pipelineDispatchEligible(snapshot)
+	prior, found, err := c.prior(snapshot, "pipeline", request.ExpectedHead)
+	if err != nil || found && request.InspectRun == nil {
+		return prior, err
+	}
+	announced, waiting, err := c.pipelineDispatchEligible(snapshot)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrNotEligible, err)
 	}
-	if !pending {
+	if len(waiting) > 0 {
+		for _, job := range announced {
+			if hasRunForAnnouncedJob(snapshot, job) {
+				if request.InspectRun != nil {
+					return c.recoverPipeline(ctx, request, snapshot, waiting)
+				}
+				waiting = nil
+				break
+			}
+		}
+	}
+	if found {
+		return prior, nil
+	}
+	if len(waiting) == 0 {
 		return c.noPipelineAction(request.Number, request.ExpectedHead, "no announced second-stage dispatch is pending for this head"), nil
 	}
 	return c.post(ctx, request.Number, request.ExpectedHead, "pipeline", "/"+c.config.PipelineTrigger+"\n\nReason: "+request.Reason, snapshot, nil)

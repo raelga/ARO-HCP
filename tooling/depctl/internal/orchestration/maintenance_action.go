@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -375,7 +377,9 @@ func (e *Engine) dispatchOne(ctx context.Context, repository string, number int,
 	if freshKind != kind || decision.State != "open" || decision.Merged || decision.Draft {
 		return DispatchResult{PullRequest: number, Head: expectedHead, Kind: kind, Outcome: "refused", Detail: "pull request ownership, current head or state changed before dispatch"}, nil
 	}
-	result, err := dispatcher.PipelineDispatch(ctx, prow.PipelineDispatchRequest{Number: number, ExpectedHead: expectedHead, Reason: reason})
+	result, err := dispatcher.PipelineDispatch(ctx, prow.PipelineDispatchRequest{
+		Number: number, ExpectedHead: expectedHead, Reason: reason, InspectRun: e.inspectPipelineRun,
+	})
 	if errors.Is(err, prow.ErrNotEligible) {
 		return DispatchResult{PullRequest: number, Head: expectedHead, Kind: kind, Outcome: "refused", Detail: err.Error()}, nil
 	}
@@ -383,4 +387,48 @@ func (e *Engine) dispatchOne(ctx context.Context, repository string, number int,
 		return DispatchResult{PullRequest: number, Head: expectedHead, Kind: kind, Outcome: "indeterminate", Detail: err.Error()}, fmt.Errorf("pull request #%d dispatch failed: %w", number, err)
 	}
 	return DispatchResult{PullRequest: number, Head: expectedHead, Kind: kind, Outcome: result.Receipt.Outcome, Detail: result.Detail, CommentID: result.Receipt.CommentID}, nil
+}
+
+// Verifies terminal artifacts and recognizes retryable provisioning conflicts.
+func (e *Engine) inspectPipelineRun(ctx context.Context, runURL, head string) (prow.PipelineRunState, error) {
+	dir, err := os.MkdirTemp("", "depctl-pipeline-run-")
+	if err != nil {
+		return "", fmt.Errorf("create pipeline evidence directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	manifest, err := e.deps.Evidence.Fetch(ctx, runURL, dir)
+	if err != nil {
+		return "", fmt.Errorf("fetch pipeline run evidence: %w", err)
+	}
+	if err := bindRunRevision(manifest, head); err != nil {
+		return "", fmt.Errorf("verify pipeline run revision: %w", err)
+	}
+	switch manifest.Result {
+	case "SUCCESS":
+		return prow.PipelineRunSucceeded, nil
+	case "ABORTED":
+		return prow.PipelineRunAborted, nil
+	case "FAILURE":
+		for _, file := range manifest.Files {
+			if file.Name != "build-log.txt" {
+				continue
+			}
+			log, err := os.Open(file.Path)
+			if err != nil {
+				return "", fmt.Errorf("open pipeline build log: %w", err)
+			}
+			defer log.Close()
+			content, err := io.ReadAll(io.LimitReader(log, MaxInvestigationBytes))
+			if err != nil {
+				return "", fmt.Errorf("read pipeline build log: %w", err)
+			}
+			if strings.Contains(string(content), "StorageAccountOperationInProgress") {
+				return prow.PipelineRunTransient, nil
+			}
+			return prow.PipelineRunFailed, nil
+		}
+		return "", errors.New("pipeline failure evidence has no build log")
+	default:
+		return "", fmt.Errorf("unrecognized pipeline run result %q", manifest.Result)
+	}
 }

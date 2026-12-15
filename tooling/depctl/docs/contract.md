@@ -14,7 +14,7 @@ maintenance investigation.
 
 General proposal publication and broad scheduling require an authorized execution
 integration. Explicit maintenance commands can post only fixed recovery comments,
-the fixed `/pipeline required` dispatch and the fixed hold-release command after
+the fixed `/pipeline required` dispatch, named second-stage retests and the fixed hold-release command after
 revalidating ownership, scope and complete current-head evidence.
 
 ## Preserved policy
@@ -37,6 +37,7 @@ change and not an implementation detail.
 | required checks for hold release | `ci/pipeline-gate`, `ci/prow/e2e-parallel` | `internal/policy/maintenance.go` |
 | pipeline dispatch readiness | `ci/pipeline-gate` green; at least one pending required second-stage check; no failure, missing required check, hold or prior dispatch for the head | `tooling/github/prow`, `dependabot-remediation.md`, `dependency-maintenance.md` |
 | pipeline dispatch trigger | `/pipeline required` | `tooling/depctl/cmd/maintenance/action.go` |
+| stale second-stage recovery | one named retest per current head after terminal Prow artifacts confirm a retryable failure and GitHub still shows a waiting placeholder | `tooling/github/prow`, `internal/orchestration/maintenance_action.go` |
 | tool throughput | at most two eligible family attempts, one family prepared per run, one proposal per run, one open owned tool proposal on `main` | `tool-version-updates.md` |
 | security throughput | at most six groups, one proposal per manifest, 20 reconciles plus one repair, 24-hour retest cooldown | `dependabot-remediation.md`, `depctl dependabot guard` |
 | native throughput | one family and one lifecycle action per run | `dependency-maintenance.md` |

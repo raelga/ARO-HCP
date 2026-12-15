@@ -394,7 +394,7 @@ func (r *Reader) Snapshot(ctx context.Context, number int, expectedHead string) 
 		}
 		snapshot.Statuses = append(snapshot.Statuses, forge.Status{
 			ID: status.GetID(), Context: status.GetContext(), State: status.GetState(),
-			CreatedAt: timestamp(status.CreatedAt), TargetURL: status.GetTargetURL(),
+			CreatedAt: timestamp(status.CreatedAt), TargetURL: status.GetTargetURL(), Description: status.GetDescription(),
 		})
 	}
 	for _, check := range checks {

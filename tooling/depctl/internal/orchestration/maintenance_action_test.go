@@ -18,10 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Azure/ARO-HCP/tooling/depctl/internal/forge"
+	"github.com/Azure/ARO-HCP/tooling/depctl/internal/model"
 	"github.com/Azure/ARO-HCP/tooling/depctl/internal/policy"
 	githublib "github.com/Azure/ARO-HCP/tooling/github"
 	"github.com/Azure/ARO-HCP/tooling/github/prow"
@@ -30,6 +33,37 @@ import (
 const maintenanceHead = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const maintenancePrevious = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 const maintenanceTime = "2026-11-05T15:00:00Z"
+
+type pipelineEvidence func(string) (model.EvidenceManifest, error)
+
+func (f pipelineEvidence) Fetch(_ context.Context, _, dir string) (model.EvidenceManifest, error) {
+	return f(dir)
+}
+
+func TestInspectPipelineRun(t *testing.T) {
+	for _, row := range []struct {
+		name, revision, result, log string
+		want                        prow.PipelineRunState
+	}{
+		{"transient provisioning conflict", maintenanceHead, "FAILURE", `{"code":"StorageAccountOperationInProgress"}`, prow.PipelineRunTransient},
+		{"unrelated failure", maintenanceHead, "FAILURE", "test assertion failed", prow.PipelineRunFailed},
+		{"old head", maintenancePrevious, "FAILURE", `{"code":"StorageAccountOperationInProgress"}`, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			engine := New(Deps{Evidence: pipelineEvidence(func(dir string) (model.EvidenceManifest, error) {
+				path := filepath.Join(dir, "build-log.txt")
+				err := os.WriteFile(path, []byte(row.log), 0o600)
+				return model.EvidenceManifest{Revision: row.revision, Result: row.result,
+					Files: []model.EvidenceFile{{Name: "build-log.txt", Path: path}},
+				}, err
+			})})
+			got, err := engine.inspectPipelineRun(context.Background(), "run", maintenanceHead)
+			if got != row.want || (err != nil) != (row.want == "") {
+				t.Fatalf("got %q (%v), want %q", got, err, row.want)
+			}
+		})
+	}
+}
 
 type actionForge struct {
 	*forge.Fake
